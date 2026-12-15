@@ -1,3 +1,4 @@
+import os
 from flask import Flask, render_template, request, redirect, session, flash, send_file
 import mysql.connector
 from flask_bcrypt import Bcrypt
@@ -7,18 +8,17 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 
 app = Flask(__name__)
-app.secret_key = "secretkey"
+app.secret_key = os.environ.get("SECRET_KEY", "secretkey")
 
 bcrypt = Bcrypt(app)
-
 # Database Connection
 db = mysql.connector.connect(
-    host="localhost",
-    user="root",
-    password="Nikki@18",
-    database="expense_tracker"
+    host=os.environ.get("DB_HOST", "localhost"),
+    port=int(os.environ.get("DB_PORT", 3306)),
+    user=os.environ.get("DB_USER", "root"),
+    password=os.environ.get("DB_PASSWORD", ""),
+    database=os.environ.get("DB_NAME", "expense_tracker")
 )
-
 cursor = db.cursor(dictionary=True, buffered=True)
 
 @app.route('/')
