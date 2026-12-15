@@ -1,6 +1,6 @@
 import os
+import sqlite3
 from flask import Flask, render_template, request, redirect, session, flash, send_file
-import mysql.connector
 from flask_bcrypt import Bcrypt
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from reportlab.lib import colors
@@ -11,15 +11,38 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "secretkey")
 
 bcrypt = Bcrypt(app)
-# Database Connection
-db = mysql.connector.connect(
-    host=os.environ.get("DB_HOST", "localhost"),
-    port=int(os.environ.get("DB_PORT", 3306)),
-    user=os.environ.get("DB_USER", "root"),
-    password=os.environ.get("DB_PASSWORD", ""),
-    database=os.environ.get("DB_NAME", "expense_tracker")
-)
-cursor = db.cursor(dictionary=True, buffered=True)
+
+# Database Connection (SQLite)
+def get_db():
+    conn = sqlite3.connect("expense_tracker.db")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                email TEXT NOT NULL,
+                password TEXT NOT NULL,
+                income REAL DEFAULT 0
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS expenses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                amount REAL NOT NULL,
+                category TEXT NOT NULL,
+                date TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users (id)
+            )
+        """)
+        db.commit()
+
+init_db()
 
 @app.route('/')
 def home():
@@ -27,7 +50,7 @@ def home():
         return redirect('/dashboard')
     return redirect('/login')
 
-@app.route('/register', methods=['GET','POST'])
+@app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
         username = request.form['username']
@@ -37,29 +60,30 @@ def register():
         hashed = bcrypt.generate_password_hash(password).decode('utf-8')
 
         try:
-            cursor.execute(
-                "INSERT INTO users (username,email,password) VALUES (%s,%s,%s)",
-                (username,email,hashed)
-            )
-            db.commit()
+            with get_db() as db:
+                db.execute(
+                    "INSERT INTO users (username, email, password) VALUES (?, ?, ?)",
+                    (username, email, hashed)
+                )
+                db.commit()
             flash("Account created successfully")
             return redirect('/login')
-        except:
+        except sqlite3.IntegrityError:
             flash("Username already exists")
 
     return render_template('register.html')
 
-@app.route('/login', methods=['GET','POST'])
+@app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
         username = request.form['username'].lower()
         password = request.form['password']
 
-        cursor.execute(
-            "SELECT * FROM users WHERE LOWER(username)=%s OR LOWER(email)=%s",
-            (username, username)
-        )
-        user = cursor.fetchone()
+        with get_db() as db:
+            user = db.execute(
+                "SELECT * FROM users WHERE LOWER(username)=? OR LOWER(email)=?",
+                (username, username)
+            ).fetchone()
 
         if not user:
             flash("User not found")
@@ -83,39 +107,33 @@ def dashboard():
 
     month = request.args.get('month', '').strip()
 
-    cursor.execute(
-        "SELECT income FROM users WHERE id=%s",
-        (session['user_id'],)
-    )
-    user_data = cursor.fetchone()
-    monthly_income = float(user_data['income'] or 0)
-
-    if month:
-        cursor.execute(
-            "SELECT * FROM expenses WHERE user_id=%s AND DATE_FORMAT(date,'%Y-%m')=%s ORDER BY date DESC",
-            (session['user_id'], month)
-        )
-    else:
-        cursor.execute(
-            "SELECT * FROM expenses WHERE user_id=%s ORDER BY date DESC",
+    with get_db() as db:
+        user_data = db.execute(
+            "SELECT income FROM users WHERE id=?",
             (session['user_id'],)
-        )
+        ).fetchone()
+        monthly_income = float(user_data['income'] or 0)
 
-    expenses = cursor.fetchall()
+        if month:
+            expenses = db.execute(
+                "SELECT * FROM expenses WHERE user_id=? AND strftime('%Y-%m', date)=? ORDER BY date DESC",
+                (session['user_id'], month)
+            ).fetchall()
+            total_row = db.execute(
+                "SELECT IFNULL(SUM(amount), 0) AS total FROM expenses WHERE user_id=? AND strftime('%Y-%m', date)=?",
+                (session['user_id'], month)
+            ).fetchone()
+        else:
+            expenses = db.execute(
+                "SELECT * FROM expenses WHERE user_id=? ORDER BY date DESC",
+                (session['user_id'],)
+            ).fetchall()
+            total_row = db.execute(
+                "SELECT IFNULL(SUM(amount), 0) AS total FROM expenses WHERE user_id=?",
+                (session['user_id'],)
+            ).fetchone()
 
-    if month:
-        cursor.execute(
-            "SELECT IFNULL(SUM(amount),0) AS total FROM expenses WHERE user_id=%s AND DATE_FORMAT(date,'%Y-%m')=%s",
-            (session['user_id'], month)
-        )
-    else:
-        cursor.execute(
-            "SELECT IFNULL(SUM(amount),0) AS total FROM expenses WHERE user_id=%s",
-            (session['user_id'],)
-        )
-
-    total_expense = float(cursor.fetchone()['total'])
-
+    total_expense = float(total_row['total'])
     balance = monthly_income - total_expense
 
     return render_template(
@@ -134,63 +152,69 @@ def add_expense():
 
     action = request.form.get('action')
 
-    if action == "income":
-        income = request.form.get('monthly_income')
+    with get_db() as db:
+        if action == "income":
+            income = request.form.get('monthly_income')
+            db.execute(
+                "UPDATE users SET income=? WHERE id=?",
+                (income, session['user_id'])
+            )
+            db.commit()
+            flash("Income updated")
+            return redirect('/dashboard')
 
-        cursor.execute(
-            "UPDATE users SET income=%s WHERE id=%s",
-            (income, session['user_id'])
-        )
-        db.commit()
+        if action == "add":
+            title = request.form.get('title')
+            amount = request.form.get('amount')
+            category = request.form.get('category')
+            date = request.form.get('date')
 
-        flash("Income updated")
-        return redirect('/dashboard')
+            db.execute(
+                "INSERT INTO expenses (user_id, title, amount, category, date) VALUES (?, ?, ?, ?, ?)",
+                (session['user_id'], title, amount, category, date)
+            )
+            db.commit()
+            flash("Expense added")
+            return redirect('/dashboard')
 
-    if action == "add":
-        title = request.form.get('title')
-        amount = request.form.get('amount')
-        category = request.form.get('category')
-        date = request.form.get('date')
-
-        cursor.execute(
-            "INSERT INTO expenses (user_id,title,amount,category,date) VALUES (%s,%s,%s,%s,%s)",
-            (session['user_id'], title, amount, category, date)
-        )
-        db.commit()
-
-        flash("Expense added")
-        return redirect('/dashboard')
+    return redirect('/dashboard')
 
 @app.route('/delete/<int:id>')
 def delete_expense(id):
-    cursor.execute(
-        "DELETE FROM expenses WHERE id=%s AND user_id=%s",
-        (id, session['user_id'])
-    )
-    db.commit()
-    return redirect('/dashboard')
+    if 'user_id' not in session:
+        return redirect('/login')
 
-@app.route('/edit/<int:id>', methods=['GET','POST'])
-def edit_expense(id):
-    if request.method == 'POST':
-        title = request.form['title']
-        amount = request.form['amount']
-        category = request.form['category']
-        date = request.form['date']
-
-        cursor.execute(
-            "UPDATE expenses SET title=%s, amount=%s, category=%s, date=%s WHERE id=%s AND user_id=%s",
-            (title, amount, category, date, id, session['user_id'])
+    with get_db() as db:
+        db.execute(
+            "DELETE FROM expenses WHERE id=? AND user_id=?",
+            (id, session['user_id'])
         )
         db.commit()
+    return redirect('/dashboard')
 
-        return redirect('/dashboard')
+@app.route('/edit/<int:id>', methods=['GET', 'POST'])
+def edit_expense(id):
+    if 'user_id' not in session:
+        return redirect('/login')
 
-    cursor.execute(
-        "SELECT * FROM expenses WHERE id=%s AND user_id=%s",
-        (id, session['user_id'])
-    )
-    expense = cursor.fetchone()
+    with get_db() as db:
+        if request.method == 'POST':
+            title = request.form['title']
+            amount = request.form['amount']
+            category = request.form['category']
+            date = request.form['date']
+
+            db.execute(
+                "UPDATE expenses SET title=?, amount=?, category=?, date=? WHERE id=? AND user_id=?",
+                (title, amount, category, date, id, session['user_id'])
+            )
+            db.commit()
+            return redirect('/dashboard')
+
+        expense = db.execute(
+            "SELECT * FROM expenses WHERE id=? AND user_id=?",
+            (id, session['user_id'])
+        ).fetchone()
 
     return render_template('edit.html', expense=expense)
 
@@ -201,20 +225,19 @@ def download_pdf():
 
     month = request.args.get('month', '').strip()
 
-    if month:
-        cursor.execute(
-            "SELECT * FROM expenses WHERE user_id=%s AND DATE_FORMAT(date,'%Y-%m')=%s ORDER BY date DESC",
-            (session['user_id'], month)
-        )
-        title = f"Expense Report - {month}"
-    else:
-        cursor.execute(
-            "SELECT * FROM expenses WHERE user_id=%s ORDER BY date DESC",
-            (session['user_id'],)
-        )
-        title = "Expense Report - All Expenses"
-
-    expenses = cursor.fetchall()
+    with get_db() as db:
+        if month:
+            expenses = db.execute(
+                "SELECT * FROM expenses WHERE user_id=? AND strftime('%Y-%m', date)=? ORDER BY date DESC",
+                (session['user_id'], month)
+            ).fetchall()
+            title = f"Expense Report - {month}"
+        else:
+            expenses = db.execute(
+                "SELECT * FROM expenses WHERE user_id=? ORDER BY date DESC",
+                (session['user_id'],)
+            ).fetchall()
+            title = "Expense Report - All Expenses"
 
     file_path = "report.pdf"
     doc = SimpleDocTemplate(file_path, pagesize=letter)
@@ -241,10 +264,10 @@ def download_pdf():
         table = Table(data)
 
         table.setStyle(TableStyle([
-            ('BACKGROUND', (0,0), (-1,0), colors.grey),
-            ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
-            ('ALIGN', (0,0), (-1,-1), 'CENTER'),
-            ('GRID', (0,0), (-1,-1), 1, colors.black)
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
         ]))
 
         elements.append(table)
@@ -262,6 +285,5 @@ def logout():
     session.clear()
     return redirect('/login')
 
-# Explicitly defining development host configuration
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5000, debug=True)
